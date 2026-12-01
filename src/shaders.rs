@@ -229,7 +229,8 @@ mod bf16_round_tests {
             let f16wgsl = prefill_gemm_cfg(tm, tm, false, false, false, false, false, true, true);
             assert!(f16wgsl.starts_with("enable f16;\n"));
             assert!(f16wgsl.contains("array<f16,"));
-            assert!(f16wgsl.contains("bitcast<vec2<f16>>"));
+            assert!(f16wgsl.contains("vec2<f16>(unpack2x16float("));
+            assert!(!f16wgsl.contains("bitcast<vec2<f16>>"));
             assert!(f16wgsl.contains("array<vec4<u32>>"));
             assert!(f16wgsl.contains("f32(As["));
             assert!(f16wgsl.contains("f32(Bs["));
@@ -240,6 +241,63 @@ mod bf16_round_tests {
         assert!(wgsl64.contains("const CAUSAL: u32 = 1u;"));
         assert!(wgsl64.contains("const CAUSAL_K: u32 = 1u;"));
         assert!(wgsl64.contains("array<vec4<u32>>"));
+    }
+
+    /// Parse and validate WGSL in Naga on the CPU with all capabilities
+    /// enabled, so `f16` and non-32-lane subgroup shaders are always
+    /// type-checked even on GPUs without `SHADER_F16` (or headless CI).
+    fn naga_validate(src: &str, what: &str) {
+        let module = wgpu::naga::front::wgsl::parse_str(src)
+            .unwrap_or_else(|e| panic!("{what} failed WGSL parse:\n{}", e.emit_to_string(src)));
+        let mut validator = wgpu::naga::valid::Validator::new(
+            wgpu::naga::valid::ValidationFlags::all(),
+            wgpu::naga::valid::Capabilities::all(),
+        );
+        validator
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("{what} failed Naga validation: {e:?}"));
+    }
+
+    #[test]
+    fn naga_validates_all_stage3_wgsl_variants_including_f16() {
+        let f16_prelude = Half::F16.prelude();
+        let bf16_prelude = Half::Bf16.prelude();
+        for mode in [SubgroupMode::None, SubgroupMode::Warp32, SubgroupMode::Generic] {
+            for bs in [32usize, 64, 128, 256, 512, 1024] {
+                let raw = softmax_causal_mode(bs, mode);
+                for (name, prelude) in [("f16", f16_prelude), ("bf16", bf16_prelude)] {
+                    let src = crate::gpu::assemble_wgsl(prelude, &raw);
+                    naga_validate(&src, &format!("softmax/{mode:?}/bs={bs}/{name}"));
+                }
+            }
+        }
+        for &(use_vec4, use_f16) in &[(false, false), (true, false), (true, true)] {
+            for tm in [4usize, 8] {
+                if !use_vec4 && tm == 4 {
+                    continue;
+                }
+                for &(transb, beta, bias, causal, causal_k) in &[
+                    (false, false, false, false, false),
+                    (false, true, false, false, false),
+                    (false, false, true, false, false),
+                    (false, true, true, false, false),
+                    (true, false, false, false, false),
+                    (false, false, false, true, false),
+                    (true, false, false, false, true),
+                ] {
+                    let raw = prefill_gemm_cfg(
+                        tm, tm, transb, beta, bias, causal, causal_k, use_vec4, use_f16,
+                    );
+                    let src = crate::gpu::assemble_wgsl(f16_prelude, &raw);
+                    naga_validate(
+                        &src,
+                        &format!(
+                            "gemm/tm={tm}/v4={use_vec4}/f16={use_f16}/tb={transb}/b={beta}/bi={bias}/c={causal}/ck={causal_k}"
+                        ),
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -2302,12 +2360,15 @@ fn prefill_gemm_vector_impl(
 
     // One `vec4<u32>` is four packed words = eight halves.  Store into the
     // padded shared tile at the same element positions the scalar kernel used.
+    // Naga 30 drops the target vector arity and width on `bitcast<vec2<f16>>(u32)`,
+    // typing it as scalar `f32`, so unpack via `unpack2x16float` (exact for
+    // every representable f16) and narrow as `vec2<f16>`.
     let store_word = |name: &str, word: &str, base: &str| -> String {
         let mut t = String::new();
         let comps = ["x", "y", "z", "w"];
         for (word_half, c) in comps.iter().enumerate() {
             let pair = if use_f16 {
-                format!("bitcast<vec2<f16>>({word}.{c})")
+                format!("vec2<f16>(unpack2x16float({word}.{c}))")
             } else {
                 format!("unpack_h({word}.{c})")
             };
@@ -2327,7 +2388,7 @@ fn prefill_gemm_vector_impl(
         let comps = ["x", "y", "z", "w"];
         for (word_half, c) in comps.iter().enumerate() {
             let pair = if use_f16 {
-                format!("bitcast<vec2<f16>>({word}.{c})")
+                format!("vec2<f16>(unpack2x16float({word}.{c}))")
             } else {
                 format!("unpack_h({word}.{c})")
             };
