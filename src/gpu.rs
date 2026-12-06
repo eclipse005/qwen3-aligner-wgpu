@@ -9,7 +9,8 @@
 use anyhow::{bail, Context, Result};
 
 /// A wgpu device plus the queue, adapter info and negotiated limits.
-pub struct Gpu {    pub device: wgpu::Device,
+pub struct Gpu {
+    pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pub info: wgpu::AdapterInfo,
     pub limits: wgpu::Limits,
@@ -29,7 +30,9 @@ pub struct Gpu {    pub device: wgpu::Device,
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum DeviceSelector {
     /// The default: discrete, then integrated, then a virtual GPU. CPU adapters
-    /// are skipped. Vulkan is tried before Metal, D3D12, and GL (see [`rank`]).
+    /// are skipped. Native backends are probed first (Metal before Vulkan on
+    /// Apple platforms, Vulkan before Metal elsewhere), D3D12 only when they
+    /// expose no real GPU, GL last (see [`backend_plan`]).
     #[default]
     Auto,
     /// A compute runtime and which device of it: `Runtime { api: Vulkan, index: 1 }`
@@ -50,7 +53,7 @@ pub enum DeviceSelector {
     Name(String),
 }
 
-/// The compute runtimes this engine can run on, in the order it tries them.
+/// The compute runtimes this engine can run on, as `--device` spells them.
 ///
 /// `cpu` is our own implementation (see [`DeviceSelector::Cpu`]).  On Windows
 /// wgpu drives the GPU through D3D12 **compute**, not DirectML.
@@ -152,76 +155,134 @@ impl Backend {
     }
 }
 
-/// The runtimes in the order [`rank`] prefers them.
-const API_RANK_ORDER: [wgpu::Backend; 5] = [
-    wgpu::Backend::Vulkan,
-    wgpu::Backend::Metal,
-    wgpu::Backend::Dx12,
-    wgpu::Backend::Gl,
-    wgpu::Backend::BrowserWebGpu,
-];
-
-/// An instance that only knows about `backends`.
+/// The native compute backends of this OS, best first.
 ///
-/// `Instance::default()` enables every runtime this build has, and creating it
-/// is where the loaders of those runtimes get loaded: **127 ms** on this machine
-/// against **20 ms** for a Vulkan-only instance (Vulkan's own enumeration is
-/// 2.6 ms, D3D12's is 924 ms — both after the instance exists).  Flags and
-/// backend options stay the defaults `Instance::default()` uses.
-fn instance_for(backends: wgpu::Backends) -> wgpu::Instance {
-    if backends == wgpu::Backends::all() {
-        return wgpu::Instance::default();
+/// `Gl` is deliberately absent.  On Windows the GL backend is WGL: creating its
+/// `Instance` starts a hidden-window helper thread and loads `opengl32.dll` plus
+/// the vendor's *OpenGL* ICD (Intel's `igxelpgicd64.dll`, for example), even
+/// when nothing ever drives it.  An unused GL instance outlives the probe (the
+/// device keeps the whole `wgpu_core::Global`, and with it every initialized
+/// backend, alive for the process), and that OpenGL ICD then faults while
+/// unloading itself inside `LdrShutdownProcess`.  GL is still offered, one tier
+/// down.
+fn primary_backends() -> &'static [wgpu::Backend] {
+    if cfg!(any(target_os = "macos", target_os = "ios")) {
+        // Metal is the OS compute API there; Vulkan needs a portability layer.
+        &[wgpu::Backend::Metal, wgpu::Backend::Vulkan]
+    } else {
+        &[wgpu::Backend::Vulkan, wgpu::Backend::Metal]
     }
-    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-    desc.backends = backends;
-    wgpu::Instance::new(desc)
 }
 
-/// Adapters `selector` needs to see, gathered no more widely than that.
+/// The compatibility tier: the OS's second-choice compute API, probed only when
+/// the native tier exposes no real GPU.
 ///
-/// This is startup cost, and on Windows it is not small: a default instance plus
-/// a D3D12 enumeration is **~1.05 s**, against 20 ms + 2.6 ms for a Vulkan-only
-/// instance — all of it before a single weight is read.  So:
-///
-/// * a named runtime gets an instance of itself and enumerates only itself;
-/// * a raw index or a name substring is defined over the whole list, so those
-///   still take the full instance and the full enumeration;
-/// * `Auto` walks the runtimes in [`rank`] order — instance and all — and stops
-///   as soon as a discrete GPU turns up: a later runtime could then only tie on
-///   device class, and ties go to the earlier runtime, so the pick is the one
-///   the full enumeration would have made.  A machine whose Vulkan has only an
-///   iGPU (or nothing) still walks on, because there D3D12 *can* change the
-///   answer.
-async fn adapters_for(selector: &DeviceSelector) -> Vec<wgpu::Adapter> {
-    match selector {
-        DeviceSelector::Runtime { api, .. } => {
-            let b = wgpu::Backends::from(*api);
-            instance_for(b).enumerate_adapters(b).await
-        }
-        DeviceSelector::Index(_) | DeviceSelector::Name(_) => instance_for(wgpu::Backends::all())
-            .enumerate_adapters(wgpu::Backends::all())
-            .await,
-        DeviceSelector::Auto => {
-            let mut all = Vec::new();
-            for api in API_RANK_ORDER {
-                let b = wgpu::Backends::from(api);
-                let mut found = instance_for(b).enumerate_adapters(b).await;
-                let discrete = found
-                    .iter()
-                    .any(|a| a.get_info().device_type == wgpu::DeviceType::DiscreteGpu);
-                all.append(&mut found);
-                if discrete {
-                    break;
-                }
-            }
-            all
-        }
-        DeviceSelector::Cpu => Vec::new(),
+/// wgpu's default features compile D3D12 on every platform, but only Windows has
+/// devices for it — elsewhere the tier is empty and costs nothing.
+fn compat_backends() -> &'static [wgpu::Backend] {
+    if cfg!(target_os = "windows") {
+        &[wgpu::Backend::Dx12]
+    } else {
+        &[]
     }
+}
+
+/// The last-resort tier, probed only when no higher tier exposes a real GPU.
+fn fallback_backends() -> &'static [wgpu::Backend] {
+    &[wgpu::Backend::Gl]
+}
+
+/// One probing tier: the backends to try, in this order, each in its own
+/// single-backend `wgpu::Instance`.
+#[derive(Debug, PartialEq, Eq)]
+struct BackendTier {
+    backends: Vec<wgpu::Backend>,
+}
+
+/// Which backends to initialize for `selector`, best tier first.
+///
+/// An explicit `DeviceSelector::Runtime` pins the plan to that one backend and
+/// nothing else is ever initialized.  Everything else (`auto`, `cpu`, a raw
+/// index, a name substring) is unpinned: the OS's native compute backends first,
+/// the compatibility API next, `Gl` last.  Pure, so the tiering is testable
+/// without a GPU.
+fn backend_plan(selector: Option<&DeviceSelector>) -> Vec<BackendTier> {
+    if let Some(DeviceSelector::Runtime { api, .. }) = selector {
+        return vec![BackendTier {
+            backends: vec![*api],
+        }];
+    }
+    [primary_backends(), compat_backends(), fallback_backends()]
+        .into_iter()
+        .filter(|backends| !backends.is_empty())
+        .map(|backends| BackendTier {
+            backends: backends.to_vec(),
+        })
+        .collect()
+}
+
+/// Order graphics APIs the way [`backend_plan`] probes them: Metal first on
+/// macOS/iOS, Vulkan first everywhere else, D3D12 next, GL last.
+fn api_rank(backend: wgpu::Backend) -> u8 {
+    let apple = cfg!(any(target_os = "macos", target_os = "ios"));
+    match backend {
+        wgpu::Backend::Vulkan => u8::from(apple),
+        wgpu::Backend::Metal => u8::from(!apple),
+        wgpu::Backend::Dx12 => 2,
+        wgpu::Backend::Gl => 3,
+        _ => 4,
+    }
+}
+
+/// Enumerate one backend's adapters, in an `Instance` that initializes that
+/// backend and no other.
+///
+/// The instance is returned with its adapters because it has to outlive them
+/// (`Adapter` needs the driver context it was enumerated from).  Handing it back
+/// instead of keeping it in a long-lived struct is what lets a losing backend be
+/// torn down before the next one is initialized.
+fn probe_backend(backend: wgpu::Backend) -> (wgpu::Instance, Vec<wgpu::Adapter>) {
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = wgpu::Backends::from(backend);
+    let backends = desc.backends;
+    let instance = wgpu::Instance::new(desc);
+    let adapters = pollster::block_on(instance.enumerate_adapters(backends));
+    (instance, adapters)
+}
+
+/// Walk `plan` until a real GPU turns up, and return that backend's adapters.
+///
+/// Every backend gets its own `Instance`, and one that exposes nothing is
+/// dropped — together with the driver it loaded — before the next backend is
+/// initialized.  A tier that exposes only software adapters does not stop the
+/// walk, because a lower tier may still hold the real GPU; when no tier has one,
+/// the first tier that exposed anything is returned, so a CPU-only machine can
+/// still list and address what it has.  Returning the winning instance keeps it
+/// alive for as long as the adapters made from it.
+fn probe_plan(plan: &[BackendTier]) -> Option<(wgpu::Instance, Vec<wgpu::Adapter>)> {
+    let mut software: Option<(wgpu::Instance, Vec<wgpu::Adapter>)> = None;
+    for tier in plan {
+        for &backend in &tier.backends {
+            let (instance, adapters) = probe_backend(backend);
+            if adapters.is_empty() {
+                continue;
+            }
+            if adapters
+                .iter()
+                .any(|a| is_real_gpu(a.get_info().device_type))
+            {
+                return Some((instance, adapters));
+            }
+            if software.is_none() {
+                software = Some((instance, adapters));
+            }
+        }
+    }
+    software
 }
 
 /// Discrete, then integrated, then virtual. A CPU adapter is not a GPU.
-/// The second key of [`rank`] is the graphics API: Vulkan, Metal, D3D12, GL.
+/// The second key of [`rank`] is the graphics API, ordered by [`api_rank`].
 fn device_class(kind: wgpu::DeviceType) -> u8 {
     match kind {
         wgpu::DeviceType::DiscreteGpu => 0,
@@ -232,20 +293,21 @@ fn device_class(kind: wgpu::DeviceType) -> u8 {
     }
 }
 
-fn is_real_gpu(info: &wgpu::AdapterInfo) -> bool {
-    device_class(info.device_type) <= 2
+/// A real GPU for the purpose of stopping the tier walk: discrete, integrated or
+/// virtual, but not a software adapter.  Integrated counts — stopping only on a
+/// discrete GPU would walk an iGPU-only laptop (and every Apple Silicon Mac) on
+/// into D3D12 and then WGL for nothing.
+fn is_real_gpu(kind: wgpu::DeviceType) -> bool {
+    matches!(
+        kind,
+        wgpu::DeviceType::DiscreteGpu
+            | wgpu::DeviceType::IntegratedGpu
+            | wgpu::DeviceType::VirtualGpu
+    )
 }
 
 fn rank(info: &wgpu::AdapterInfo) -> (u8, u8) {
-    let class = device_class(info.device_type);
-    let api = match info.backend {
-        wgpu::Backend::Vulkan => 0,
-        wgpu::Backend::Metal => 1,
-        wgpu::Backend::Dx12 => 2,
-        wgpu::Backend::Gl => 3,
-        _ => 4,
-    };
-    (class, api)
+    (device_class(info.device_type), api_rank(info.backend))
 }
 
 /// `#0 NVIDIA … (Vulkan, DiscreteGpu), #1 Intel …` — for "no such device" errors.
@@ -255,7 +317,10 @@ fn list_names(adapters: &[wgpu::Adapter]) -> String {
         .enumerate()
         .map(|(i, a)| {
             let info = a.get_info();
-            format!("#{i} {} ({:?}, {:?})", info.name, info.backend, info.device_type)
+            format!(
+                "#{i} {} ({:?}, {:?})",
+                info.name, info.backend, info.device_type
+            )
         })
         .collect::<Vec<_>>()
         .join(", ")
@@ -332,18 +397,18 @@ impl DeviceInfo {
     }
 }
 
-/// Every adapter this instance can see, in wgpu's enumeration order — the order
-/// [`DeviceSelector::Index`] indexes into.  One entry per *(device, graphics
-/// API)* pair: the same physical GPU appears once per API it is reachable
-/// through.
+/// Every adapter this engine can use, in the order [`DeviceSelector::Index`]
+/// indexes into.  One entry per *(device, graphics API)* pair: the same
+/// physical GPU appears once per API it is reachable through.
+///
+/// Probed exactly like [`Gpu::new_with`] probes for `#N`: native backends first,
+/// lower tiers only when they expose no real GPU.
 pub async fn list_devices() -> Vec<DeviceInfo> {
-    let instance = wgpu::Instance::default();
-    instance
-        .enumerate_adapters(wgpu::Backends::all())
-        .await
-        .iter()
-        .map(DeviceInfo::from_adapter)
-        .collect()
+    let plan = backend_plan(None);
+    let Some((_probe, adapters)) = probe_plan(&plan) else {
+        return Vec::new();
+    };
+    adapters.iter().map(DeviceInfo::from_adapter).collect()
 }
 
 /// One selectable target, named the way [`DeviceSelector::parse`] wants it:
@@ -366,7 +431,10 @@ impl DeviceTarget {
         } else if self.info.subgroup_min == self.info.subgroup_max {
             format!("subgroup {}", self.info.subgroup_min)
         } else {
-            format!("subgroup {}..{}", self.info.subgroup_min, self.info.subgroup_max)
+            format!(
+                "subgroup {}..{}",
+                self.info.subgroup_min, self.info.subgroup_max
+            )
         };
         format!(
             "{}{:<10} {} ({}, {}, driver {}) binding {} MiB, {sg}, pso-cache {}",
@@ -377,7 +445,11 @@ impl DeviceTarget {
             self.info.device_type_str(),
             self.info.driver,
             self.info.max_binding_bytes / (1024 * 1024),
-            if self.info.pipeline_cache { "yes" } else { "no" },
+            if self.info.pipeline_cache {
+                "yes"
+            } else {
+                "no"
+            },
         )
     }
 }
@@ -409,8 +481,10 @@ fn vendor_label(id: u32) -> &'static str {
 /// the runtime's devices ordered discrete-before-integrated (so the index is
 /// stable), and the whole list ordered by [`rank`] with the default marked.
 pub async fn list_targets() -> Vec<DeviceTarget> {
-    let instance = wgpu::Instance::default();
-    let adapters = instance.enumerate_adapters(wgpu::Backends::all()).await;
+    let plan = backend_plan(None);
+    let Some((_probe, adapters)) = probe_plan(&plan) else {
+        return Vec::new();
+    };
     let mut infos: Vec<DeviceInfo> = adapters.iter().map(DeviceInfo::from_adapter).collect();
     infos.sort_by_key(|d| (rank_of(d), d.name.clone()));
 
@@ -443,15 +517,7 @@ pub fn runtime_name(api: wgpu::Backend) -> &'static str {
 }
 
 fn rank_of(d: &DeviceInfo) -> (u8, u8) {
-    let class = device_class(d.device_type);
-    let api = match d.backend {
-        wgpu::Backend::Vulkan => 0,
-        wgpu::Backend::Metal => 1,
-        wgpu::Backend::Dx12 => 2,
-        wgpu::Backend::Gl => 3,
-        _ => 4,
-    };
-    (class, api)
+    (device_class(d.device_type), api_rank(d.backend))
 }
 
 impl Gpu {
@@ -482,13 +548,17 @@ impl Gpu {
             );
         }
         let t = std::time::Instant::now();
-        let adapters = adapters_for(&selector).await;
+        // One backend per `wgpu::Instance`, and only the backends the plan
+        // needs: a losing backend's instance - and the driver it loaded - is
+        // dropped while probing, so the device below is the only thing that
+        // keeps a backend alive.  `_probe` is that winning instance; the
+        // `Device` shares its `wgpu_core::Global`, so it stays loaded for as
+        // long as the device does and no further.
+        let plan = backend_plan(Some(&selector));
+        let Some((_probe, adapters)) = probe_plan(&plan) else {
+            bail!("no wgpu adapters found (selector {selector:?}); try listing them first");
+        };
         crate::load_trace::note("gpu: instance + enumerate", t);
-        if adapters.is_empty() {
-            bail!(
-                "no wgpu adapters found (selector {selector:?}); try listing them first"
-            );
-        }
 
         // `Runtime { api, index }` picks the index-th *device* of that runtime,
         // ordered best-first (discrete before integrated), so `vulkan:1` is a
@@ -508,7 +578,10 @@ impl Gpu {
                 let mut hits: Vec<&wgpu::Adapter> = adapters
                     .iter()
                     .filter(|a| sel.matches(&a.get_info()))
-                    .filter(|a| !matches!(sel, DeviceSelector::Auto) || is_real_gpu(&a.get_info()))
+                    .filter(|a| {
+                        !matches!(sel, DeviceSelector::Auto)
+                            || is_real_gpu(a.get_info().device_type)
+                    })
                     .collect();
                 if hits.is_empty() {
                     let hint = if matches!(sel, DeviceSelector::Auto) {
@@ -798,7 +871,10 @@ impl Gpu {
 
     /// Start a bulk upload session (load-time weight transfer).
     pub fn uploader(&self) -> BulkUpload<'_> {
-        BulkUpload { gpu: self, pending: 0 }
+        BulkUpload {
+            gpu: self,
+            pending: 0,
+        }
     }
 
     pub fn readback(&self, buf: &wgpu::Buffer, bytes: u64) -> Result<Vec<u8>> {
@@ -821,7 +897,9 @@ impl Gpu {
         self.device
             .poll(wgpu::PollType::wait_indefinitely())
             .context("poll for readback")?;
-        rx.recv().context("map callback dropped")?.context("map buffer")?;
+        rx.recv()
+            .context("map callback dropped")?
+            .context("map buffer")?;
         let mut data = slice.get_mapped_range()?.to_vec();
         // `BufferSlice` is `Copy`, so an explicit `drop` here would be a no-op —
         // the map is released by `staging.unmap()` below, not by dropping this.
@@ -849,18 +927,22 @@ impl Gpu {
     ) -> Result<wgpu::ComputePipeline> {
         let source = assemble_wgsl(crate::shaders::half().prelude(), wgsl);
         let guard = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some(label),
-            source: wgpu::ShaderSource::Wgsl(source.into()),
-        });
-        let pipe = self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some(label),
-            layout,
-            module: &module,
-            entry_point: Some(entry),
-            compilation_options: Default::default(),
-            cache: self.pipeline_cache.as_ref(),
-        });
+        let module = self
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(label),
+                source: wgpu::ShaderSource::Wgsl(source.into()),
+            });
+        let pipe = self
+            .device
+            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(label),
+                layout,
+                module: &module,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                cache: self.pipeline_cache.as_ref(),
+            });
         let err = pollster::block_on(guard.pop());
         if let Some(e) = err {
             bail!("pipeline {label} failed validation: {e}");
@@ -890,8 +972,9 @@ impl Gpu {
             .map_or(4, |n| n.get())
             .min(jobs.len());
         let next = AtomicUsize::new(0);
-        let slots: Vec<std::sync::OnceLock<Result<wgpu::ComputePipeline>>> =
-            (0..jobs.len()).map(|_| std::sync::OnceLock::new()).collect();
+        let slots: Vec<std::sync::OnceLock<Result<wgpu::ComputePipeline>>> = (0..jobs.len())
+            .map(|_| std::sync::OnceLock::new())
+            .collect();
         std::thread::scope(|scope| {
             for _ in 0..workers {
                 scope.spawn(|| loop {
@@ -906,7 +989,9 @@ impl Gpu {
         });
         let mut out = std::collections::HashMap::with_capacity(jobs.len());
         for (slot, job) in slots.into_iter().zip(jobs) {
-            let pipe = slot.into_inner().expect("every job is picked up by a worker")?;
+            let pipe = slot
+                .into_inner()
+                .expect("every job is picked up by a worker")?;
             if out.insert(job.label.to_string(), pipe).is_some() {
                 bail!("duplicate pipeline label {:?}", job.label);
             }
@@ -933,7 +1018,12 @@ impl<'a> PipeJob<'a> {
         entry: &'a str,
         layout: Option<&'a wgpu::PipelineLayout>,
     ) -> Self {
-        Self { label, wgsl, entry, layout }
+        Self {
+            label,
+            wgsl,
+            entry,
+            layout,
+        }
     }
 }
 
@@ -955,7 +1045,10 @@ fn pipeline_cache_path(info: &wgpu::AdapterInfo) -> Option<std::path::PathBuf> {
         info.backend,
         info.driver_info.replace(['\\', '/', ':', ' '], "_")
     );
-    Some(root.join("qwen3-aligner-wgpu").join(format!("{key}.pipeline_cache")))
+    Some(
+        root.join("qwen3-aligner-wgpu")
+            .join(format!("{key}.pipeline_cache")),
+    )
 }
 
 /// Outstanding deferred-copy bytes tolerated before a flush.  wgpu defers every
@@ -1002,7 +1095,10 @@ impl<'a> BulkUpload<'a> {
     /// alignment); every f16 row is a multiple of 2, and every call site here
     /// passes whole matrices.
     pub fn upload_at(&mut self, buf: &wgpu::Buffer, offset: u64, data: &[u8]) -> Result<()> {
-        anyhow::ensure!(offset % 4 == 0, "upload offset {offset} is not 4-byte aligned");
+        anyhow::ensure!(
+            offset.is_multiple_of(4),
+            "upload offset {offset} is not 4-byte aligned"
+        );
         let budget = (STAGING_BUDGET as usize).max(1);
         let mut off = offset;
         for piece in data.chunks(budget) {
@@ -1103,6 +1199,131 @@ mod tests {
         assert!(device_class(VirtualGpu) < device_class(Cpu));
     }
 
+    // -----------------------------------------------------------------------
+    // Backend probing plan
+    //
+    // Which backends get a `wgpu::Instance` is pure policy, and the policy is
+    // what keeps an unused OpenGL instance (and its vendor ICD) from being
+    // loaded and pinned for the life of the process.  No GPU is touched below.
+    // -----------------------------------------------------------------------
+
+    /// The plan as `[backends per tier]`, for readable assertions.
+    fn tiers(plan: &[BackendTier]) -> Vec<Vec<wgpu::Backend>> {
+        plan.iter().map(|tier| tier.backends.clone()).collect()
+    }
+
+    #[test]
+    fn primary_tier_is_os_ordered_and_never_gl() {
+        let apple = cfg!(any(target_os = "macos", target_os = "ios"));
+        let expected: &[wgpu::Backend] = if apple {
+            &[wgpu::Backend::Metal, wgpu::Backend::Vulkan]
+        } else {
+            &[wgpu::Backend::Vulkan, wgpu::Backend::Metal]
+        };
+        assert_eq!(primary_backends(), expected);
+        assert!(!primary_backends().contains(&wgpu::Backend::Gl));
+    }
+
+    #[test]
+    fn compat_tier_is_dx12_on_windows_only() {
+        if cfg!(target_os = "windows") {
+            assert_eq!(compat_backends(), &[wgpu::Backend::Dx12]);
+        } else {
+            assert!(compat_backends().is_empty());
+        }
+    }
+
+    #[test]
+    fn fallback_tier_is_gl_and_last() {
+        assert_eq!(fallback_backends(), &[wgpu::Backend::Gl]);
+        let plan = backend_plan(None);
+        assert_eq!(plan.last().unwrap().backends, vec![wgpu::Backend::Gl]);
+        assert!(plan[..plan.len() - 1]
+            .iter()
+            .all(|tier| !tier.backends.contains(&wgpu::Backend::Gl)));
+    }
+
+    #[test]
+    fn explicit_runtime_plans_probe_that_backend_alone() {
+        for api in [
+            wgpu::Backend::Vulkan,
+            wgpu::Backend::Metal,
+            wgpu::Backend::Gl,
+            wgpu::Backend::Dx12,
+        ] {
+            let selector = DeviceSelector::Runtime { api, index: 1 };
+            assert_eq!(tiers(&backend_plan(Some(&selector))), vec![vec![api]]);
+        }
+    }
+
+    #[test]
+    fn unpinned_plans_are_native_then_compat_then_gl() {
+        let expected: Vec<Vec<wgpu::Backend>> =
+            [primary_backends(), compat_backends(), fallback_backends()]
+                .into_iter()
+                .filter(|tier| !tier.is_empty())
+                .map(|tier| tier.to_vec())
+                .collect();
+        for selector in [
+            None,
+            Some(DeviceSelector::Auto),
+            Some(DeviceSelector::Cpu),
+            Some(DeviceSelector::Index(1)),
+            Some(DeviceSelector::Name("nvidia".into())),
+        ] {
+            let plan = tiers(&backend_plan(selector.as_ref()));
+            assert_eq!(plan, expected, "{selector:?}");
+            assert!(plan.iter().all(|tier| !tier.is_empty()), "{selector:?}");
+        }
+    }
+
+    #[test]
+    fn api_rank_follows_the_probe_order() {
+        let apple = cfg!(any(target_os = "macos", target_os = "ios"));
+        if apple {
+            assert!(api_rank(wgpu::Backend::Metal) < api_rank(wgpu::Backend::Vulkan));
+        } else {
+            assert!(api_rank(wgpu::Backend::Vulkan) < api_rank(wgpu::Backend::Metal));
+        }
+        // Ranking has to agree with the tier order, or the adapter `auto` picks
+        // would not be `#0` of the listing.
+        for tier in [primary_backends(), compat_backends(), fallback_backends()] {
+            let ranks: Vec<u8> = tier.iter().map(|backend| api_rank(*backend)).collect();
+            assert!(ranks.windows(2).all(|pair| pair[0] <= pair[1]), "{ranks:?}");
+        }
+        for backend in primary_backends().iter().chain(compat_backends()) {
+            assert!(
+                api_rank(*backend) < api_rank(wgpu::Backend::Gl),
+                "{backend:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_backend_is_probed_twice() {
+        for selector in [None, Some(DeviceSelector::Auto), Some(DeviceSelector::Cpu)] {
+            let mut seen: Vec<wgpu::Backend> = Vec::new();
+            for tier in backend_plan(selector.as_ref()) {
+                for backend in tier.backends {
+                    assert!(!seen.contains(&backend), "{backend:?} probed twice");
+                    seen.push(backend);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_gpu_class_stops_the_tier_walk() {
+        use wgpu::DeviceType::{Cpu, DiscreteGpu, IntegratedGpu, VirtualGpu};
+        assert!(is_real_gpu(DiscreteGpu));
+        // The bug this guards: stopping only on a discrete GPU walked iGPU-only
+        // laptops and Apple Silicon on into D3D12 and WGL.
+        assert!(is_real_gpu(IntegratedGpu));
+        assert!(is_real_gpu(VirtualGpu));
+        assert!(!is_real_gpu(Cpu));
+        assert!(!is_real_gpu(wgpu::DeviceType::Other));
+    }
+
     #[test]
     fn assemble_wgsl_hoists_enable_directives() {
         let src = "\n  enable f16;\nenable subgroups;\n\nfn gemm() {}\n";
@@ -1116,7 +1337,10 @@ mod tests {
     #[test]
     fn assemble_wgsl_leaves_plain_shaders_unchanged() {
         let src = "fn gemm() {}\n";
-        assert_eq!(assemble_wgsl(Half::F16.prelude(), src), format!("{}{src}", Half::F16.prelude()));
+        assert_eq!(
+            assemble_wgsl(Half::F16.prelude(), src),
+            format!("{}{src}", Half::F16.prelude())
+        );
     }
 
     #[test]
@@ -1124,7 +1348,10 @@ mod tests {
         assert_eq!(Backend::parse("").unwrap(), Backend::Auto);
         assert_eq!(Backend::parse("auto").unwrap(), Backend::Auto);
         assert_eq!(Backend::parse("cpu").unwrap(), Backend::Cpu);
-        assert_eq!(Backend::parse("GPU").unwrap(), Backend::Gpu(DeviceSelector::Auto));
+        assert_eq!(
+            Backend::parse("GPU").unwrap(),
+            Backend::Gpu(DeviceSelector::Auto)
+        );
         assert!(DeviceSelector::parse("gpu").is_err());
         assert_eq!(
             Backend::parse("vulkan:1").unwrap(),
@@ -1133,10 +1360,7 @@ mod tests {
                 index: 1
             })
         );
-        assert_eq!(
-            Backend::from_selector(DeviceSelector::Auto),
-            Backend::Auto
-        );
+        assert_eq!(Backend::from_selector(DeviceSelector::Auto), Backend::Auto);
         assert_eq!(Backend::from_selector(DeviceSelector::Cpu), Backend::Cpu);
         assert_eq!(
             Backend::from_selector(DeviceSelector::Name("p104".into())),
