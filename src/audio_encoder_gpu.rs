@@ -47,6 +47,15 @@ const GEMM_BK: usize = shaders::PREFILL_GEMM_BK;
 /// much further down: measured on an M4, the encoder is 238 ms at 128x128
 /// against 262 ms at 64x64 for a 15 s clip (byte-identical output), because the
 /// f16 128x128 tile still fits three workgroups per 32 KiB core.
+/// Largest `m` (tokens) that may take the 64x64 tile in the audio tower.
+///
+/// On Metal this is 128, not the prefill's 512: raising it to 256 so a 15 s
+/// clip's 195-token transformer runs its qkv/o/fc2 GEMMs on the 64x64 tile
+/// measured **slower** on an M4 (encoder 258-262 ms against 240-252 with the
+/// 128x128 tile, output byte-identical). This tower is hidden 1024 / ffn 4096
+/// (the ASR tower's 896 / 3584 is the one that wants 64 there); its 128x128
+/// tile still keeps enough reuse. The conv GEMMs (`m_pad` 512) stay on 128
+/// either way.
 fn short_tile_m(backend: wgpu::Backend) -> usize {
     if backend == wgpu::Backend::Metal { 128 } else { 512 }
 }
