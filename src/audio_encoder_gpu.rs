@@ -43,9 +43,25 @@ const GEMM_BM: usize = shaders::PREFILL_GEMM_BM;
 const GEMM_BN: usize = shaders::PREFILL_GEMM_BN;
 const GEMM_BK: usize = shaders::PREFILL_GEMM_BK;
 
-fn tile_edges(has_f16: bool, m: usize, n: usize, batch: usize) -> (usize, usize, bool) {
+/// Shortest `m` a 64x64 tile may be chosen for. Metal keeps the 128-row tile
+/// much further down: measured on an M4, the encoder is 238 ms at 128x128
+/// against 262 ms at 64x64 for a 15 s clip (byte-identical output), because the
+/// f16 128x128 tile still fits three workgroups per 32 KiB core.
+fn short_tile_m(backend: wgpu::Backend) -> usize {
+    if backend == wgpu::Backend::Metal { 128 } else { 512 }
+}
+
+fn tile_edges(
+    backend: wgpu::Backend,
+    has_f16: bool,
+    m: usize,
+    n: usize,
+    batch: usize,
+) -> (usize, usize, bool) {
     let small = tile64_mode().unwrap_or_else(|| {
-        has_f16 && m <= 512 && (n / GEMM_BN) * m.div_ceil(GEMM_BM) * batch.max(1) < 64
+        has_f16
+            && m <= short_tile_m(backend)
+            && (n / GEMM_BN) * m.div_ceil(GEMM_BM) * batch.max(1) < 64
     });
     if small {
         (shaders::PREFILL_GEMM64_BM, shaders::PREFILL_GEMM64_BN, true)
@@ -1801,7 +1817,7 @@ impl GpuAudioEncoder {
         ldc: usize,
         bias: Option<&wgpu::Buffer>,
     ) {
-        let (bm, bn, small) = tile_edges(gpu.has_f16(), m, n, 1);
+        let (bm, bn, small) = tile_edges(gpu.info.backend, gpu.has_f16(), m, n, 1);
         let kind = if bias.is_some() { 4 } else { 2 };
         self.dispatch_gemm(
             gpu, enc, self.p.gemm(small, kind), a, w, c, m, n, k, ldc, 0, 0, 0, 1,
@@ -1878,7 +1894,7 @@ impl GpuAudioEncoder {
         ldc: usize,
         bias: Option<&wgpu::Buffer>,
     ) {
-        let (bm, bn, small) = tile_edges(gpu.has_f16(), m, n, 1);
+        let (bm, bn, small) = tile_edges(gpu.info.backend, gpu.has_f16(), m, n, 1);
         let kind = if bias.is_some() { 3 } else { 0 };
         self.dispatch_gemm(
             gpu, enc, self.p.gemm(small, kind), a, w, c, m, n, k, ldc, 0, 0, 0, 1,
@@ -1892,7 +1908,7 @@ impl GpuAudioEncoder {
     /// channel-major; `n_all == ldc`, one row per channel.
     fn gemm_conv(&self, gpu: &Gpu, enc: &mut wgpu::CommandEncoder, level: usize) {
         let l = &self.conv[level];
-        let (bm, bn, small) = tile_edges(gpu.has_f16(), l.m_pad, l.n_all, 1);
+        let (bm, bn, small) = tile_edges(gpu.info.backend, gpu.has_f16(), l.m_pad, l.n_all, 1);
         self.dispatch_gemm(
             gpu, enc, self.p.gemm(small, 1), &l.w.w, &self.col[level], &self.raw[level],
             l.m_pad, l.n_all, l.k_pad, l.n_all, 0, 0, 0, 1,
@@ -2084,7 +2100,7 @@ impl GpuAudioEncoder {
         _gy: u32,
         _reserved: usize,
     ) {
-        let (bm, bn, small) = tile_edges(gpu.has_f16(), m, n, batch);
+        let (bm, bn, small) = tile_edges(gpu.info.backend, gpu.has_f16(), m, n, batch);
         let pipe = if small { &self.p.gemm64_t } else { pipe };
         let gx = (n / bn) as u32;
         let gy = m.div_ceil(bm) as u32;

@@ -1068,9 +1068,29 @@ impl WgpuTextDecoder {
         // Modern f16-capable GPUs have high SM counts and lower shared-memory
         // pressure, so short sequences benefit from 64x64 wave occupancy;
         // older non-f16 GPUs keep 128x128 by default (`QALIGN_TILE64` overrides).
-        let tile64 = tile64_mode().unwrap_or(self.gpu.has_f16() && s <= 512);
+        //
+        // Metal is the exception measured on Apple silicon (M4, 10-core GPU):
+        // the 128x128 f16 tile (8.7 KiB of workgroup storage) still fits three
+        // workgroups per 32 KiB core, and its larger reuse wins even at short
+        // sequence lengths — 15 s clip, s=323: prefill 422 ms at 128x128 against
+        // 500 ms at 64x64, encoder 238 ms against 262 ms.  The output is
+        // byte-identical, so only the dispatch grid changes.
+        let short_tile = if self.gpu.info.backend == wgpu::Backend::Metal {
+            128
+        } else {
+            512
+        };
+        let tile64 = tile64_mode().unwrap_or(self.gpu.has_f16() && s <= short_tile);
         let bm = if tile64 { 64 } else { 128 };
         let bn = if tile64 { 64 } else { 128 };
+        if std::env::var_os("QALIGN_PREFILL_TRACE").is_some() {
+            eprintln!(
+                "prefill: s={s} cur={cur} tile64={tile64} bm={bm} bn={bn} \
+                 layers={} backend={:?}",
+                self.layers.len(),
+                self.gpu.info.backend
+            );
+        }
         let mp = s.div_ceil(128) * 128; // buffer padding stays 128-row aligned
         let np = cur.div_ceil(128) * 128;
         let cur16 = cur.div_ceil(16) * 16; // k-side zero pad for the AV GEMM
