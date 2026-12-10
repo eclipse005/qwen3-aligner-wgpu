@@ -2,6 +2,10 @@
 
 **Qwen3-ForcedAligner forced alignment in Rust with wgpu.**
 
+[![GitHub stars](https://img.shields.io/github/stars/eclipse005/qwen3-aligner-wgpu?style=flat-square&logo=github&color=f59e0b)](https://github.com/eclipse005/qwen3-aligner-wgpu/stargazers) [![GitHub forks](https://img.shields.io/github/forks/eclipse005/qwen3-aligner-wgpu?style=flat-square&logo=github)](https://github.com/eclipse005/qwen3-aligner-wgpu/network/members) [![Build](https://img.shields.io/github/actions/workflow/status/eclipse005/qwen3-aligner-wgpu/build.yml?branch=master&style=flat-square&label=build)](https://github.com/eclipse005/qwen3-aligner-wgpu/actions/workflows/build.yml) [![License](https://img.shields.io/github/license/eclipse005/qwen3-aligner-wgpu?style=flat-square&color=16a34a)](LICENSE)
+
+[![Windows](https://img.shields.io/badge/Windows-x64-0078D6?style=flat-square&logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0iI2ZmZiI%2BPHBhdGggZD0iTTAsMEgxMS4zNzdWMTEuMzcySDBaTTEyLjYyMywwSDI0VjExLjM3MkgxMi42MjNaTTAsMTIuNjIzSDExLjM3N1YyNEgwWm0xMi42MjMsMEgyNFYyNEgxMi42MjMiLz48L3N2Zz4%3D)](#install) [![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon-111111?style=flat-square&logo=apple&logoColor=white)](#install) [![Linux](https://img.shields.io/badge/Linux-x86__64-FCC624?style=flat-square&logo=linux&logoColor=111111)](#install)
+
 **English** · [简体中文](README.zh-CN.md)
 
 A lightweight, cross-platform Rust implementation of [Qwen3-ForcedAligner-0.6B](https://huggingface.co/Qwen/Qwen3-ForcedAligner-0.6B) (from the official [Qwen3-ASR](https://github.com/QwenLM/Qwen3-ASR) project), using [wgpu](https://github.com/gfx-rs/wgpu) for GPU acceleration.
@@ -62,7 +66,7 @@ align --audio speech.wav --text "hello world" --language English
 align --audio speech.wav --text transcript.txt --language English --output out.json
 ```
 
-Each result item carries `text`, `start_time` and `end_time` in seconds.
+Each result item carries `text`, `start_time` and `end_time` in seconds. Only WAV is supported; 16 kHz mono is the model's native rate and other sample rates are converted automatically. Timestamp granularity follows the tokenization: Japanese by morpheme, Chinese per character, Korean per space-separated chunk, everything else per whitespace-delimited word.
 
 | Option | Description |
 |--------|-------------|
@@ -90,61 +94,6 @@ for it in &items {
 ```
 
 `AlignItem` carries `text`, `start_time` and `end_time` (seconds). `align` takes `&mut self` — one instance performs one alignment at a time. Also available: `align_samples` for in-memory 16 kHz mono audio, `align_with_raw` for the pre-fix raw timestamps, `load_with_dtype` to select the 16-bit storage format, `set_local_head_enabled` / `local_head` / `local_head_enabled` for the refinement stage, and `split_words` / `decode_timestamps` / `fix_timestamps` for pipeline-level control. See `cargo doc` for the full API.
-
-### Audio input
-
-16 kHz mono WAV is recommended — the model's native sample rate, used without resampling. Any other sample rate is converted automatically; convert it yourself first with ffmpeg when full control matters:
-
-```bash
-ffmpeg -i input.flac -ar 16000 -ac 1 -c:a pcm_f32le output.wav
-```
-
-Only WAV is currently supported.
-
-### Timestamp granularity
-
-The timestamp granularity equals the tokenization granularity, which differs by language:
-
-| Language | Tokenization |
-|----------|--------------|
-| Japanese | by morpheme (`女子` / `アナ` / `の` / `仕事`) |
-| Korean | one token per space-separated chunk |
-| Chinese | one token per character |
-| Other languages / mixed | whitespace-separated; punctuation is dropped but words are not split (`50-minute` becomes `50minute`) |
-
-### Local Head
-
-Checkpoints such as `17slever17/Qwen3-ForcedAligner-Ultra` ship a small second
-model in `<model>/local_head/`. It does not change what the Qwen head chooses —
-it refines each chosen endpoint inside a bounded ±60 ms neighbourhood, from
-
-* the final-norm hidden rows at the word's two `<timestamp>` slots (the word's
-  own mean and its neighbours' means ride along as context), and
-* a 41×91 acoustic window centred on the coarse endpoint (±200 ms, 10 ms hop):
-  80 log-mels, log-RMS, its delta, spectral flux and 8 spectral-distance bands.
-
-It is 405k parameters, runs on the CPU (≈20 ms for a 39-word clip on this
-machine) and turns the 80 ms class grid into continuous times.  `--local-head
-auto` (the default) enables it when the directory is there; `off` stays on the
-grid; `on` refuses to run without it.  It is loaded and validated at startup
-(contract literals, tensor shapes, the 91-value normalizer, the canonical
-prior), so a mismatched package fails the load instead of producing
-plausible-looking offsets.
-
-```bash
-align --audio speech.wav --text transcript.txt --language English --local-head on
-```
-
-The port is a transcription of the reference implementation
-(`qwen_fa_ultra`) and is checked against frozen intermediates under
-`tools/gold/local_head/`: features to `1.5e-5`, head offsets and the full
-refined interval to `0.0 ms` on the same inputs.  End to end against the python
-reference on 471 Buckeye utterances the endpoint difference is p50 `0.06 ms` /
-p90 `0.34 ms`; the tail is the coarse argmax ties `docs/perf.md` already
-documents, not the head.  What is left of the ordinary difference is the towers'
-f16-vs-bf16 gap — the head reads hidden rows directly, so it uses the
-reference's own RMSNorm form (unweighted variance), which is *not* the folded
-form the coarse path uses.
 
 ### Why wgpu?
 

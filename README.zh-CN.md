@@ -2,6 +2,10 @@
 
 **基于 wgpu 的 Qwen3-ForcedAligner 强制对齐（Rust 实现）。**
 
+[![GitHub stars](https://img.shields.io/github/stars/eclipse005/qwen3-aligner-wgpu?style=flat-square&logo=github&color=f59e0b)](https://github.com/eclipse005/qwen3-aligner-wgpu/stargazers) [![GitHub forks](https://img.shields.io/github/forks/eclipse005/qwen3-aligner-wgpu?style=flat-square&logo=github)](https://github.com/eclipse005/qwen3-aligner-wgpu/network/members) [![Build](https://img.shields.io/github/actions/workflow/status/eclipse005/qwen3-aligner-wgpu/build.yml?branch=master&style=flat-square&label=build)](https://github.com/eclipse005/qwen3-aligner-wgpu/actions/workflows/build.yml) [![License](https://img.shields.io/github/license/eclipse005/qwen3-aligner-wgpu?style=flat-square&color=16a34a)](LICENSE)
+
+[![Windows](https://img.shields.io/badge/Windows-x64-0078D6?style=flat-square&logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0iI2ZmZiI%2BPHBhdGggZD0iTTAsMEgxMS4zNzdWMTEuMzcySDBaTTEyLjYyMywwSDI0VjExLjM3MkgxMi42MjNaTTAsMTIuNjIzSDExLjM3N1YyNEgwWm0xMi42MjMsMEgyNFYyNEgxMi42MjMiLz48L3N2Zz4%3D)](#安装) [![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon-111111?style=flat-square&logo=apple&logoColor=white)](#安装) [![Linux](https://img.shields.io/badge/Linux-x86__64-FCC624?style=flat-square&logo=linux&logoColor=111111)](#安装)
+
 [English](README.md) · **简体中文**
 
 [Qwen3-ForcedAligner-0.6B](https://huggingface.co/Qwen/Qwen3-ForcedAligner-0.6B)（来自官方 [Qwen3-ASR](https://github.com/QwenLM/Qwen3-ASR) 项目）的轻量级跨平台 Rust 实现，使用 [wgpu](https://github.com/gfx-rs/wgpu) 进行 GPU 加速。
@@ -62,7 +66,7 @@ align --audio speech.wav --text "hello world" --language English
 align --audio speech.wav --text transcript.txt --language English --output out.json
 ```
 
-每个结果条目包含 `text`、`start_time`、`end_time`（单位：秒）。
+每个结果条目包含 `text`、`start_time`、`end_time`（单位：秒）。仅支持 WAV；16 kHz 单声道是模型原生采样率，其它采样率自动转换。时间戳粒度与分词粒度一致：日语按词素、中文逐字、韩语按空格分块，其余按空白分词。
 
 | 参数 | 说明 |
 |------|------|
@@ -90,50 +94,6 @@ for it in &items {
 ```
 
 `AlignItem` 包含 `text`、`start_time`、`end_time`（秒）。`align` 接收 `&mut self`——一个实例同一时刻只执行一次对齐。此外还提供：`align_samples`（内存中的 16 kHz 单声道音频）、`align_with_raw`（修复前的原始时间戳）、`load_with_dtype`（选择 16 位存储格式），以及 `split_words` / `decode_timestamps` / `fix_timestamps`（流水线级控制）。完整 API 见 `cargo doc`。
-
-### 音频输入
-
-推荐 **16 kHz 单声道 WAV**——这是模型的原生采样率，不做任何重采样。其他采样率会自动转换；对结果要求严格时可先用 ffmpeg 自行转换：
-
-```bash
-ffmpeg -i input.flac -ar 16000 -ac 1 -c:a pcm_f32le output.wav
-```
-
-目前仅支持 WAV。
-
-### 时间戳粒度
-
-时间戳的粒度等于分词的粒度，不同语言的切法不同：
-
-| 语言 | 切分方式 |
-|------|----------|
-| 日语 | 按词素切（`女子` / `アナ` / `の` / `仕事`） |
-| 韩语 | 按空格切，一整段算一个 |
-| 中文 | 每个汉字算一个 |
-| 其他语言 / 混合 | 按空格切；标点会被丢弃但不拆词（`50-minute` 切为 `50minute`） |
-
-### Local Head
-
-`17slever17/Qwen3-ForcedAligner-Ultra` 这类检查点在 `<model>/local_head/` 里附带一个小模型。
-它不改变 Qwen 头选中的目标，只在**±60 ms** 的有界邻域内细化每个端点，输入是
-
-* 该词两个 `<timestamp>` 位置上的 final-norm 隐状态（连同该词均值、前后词均值共四行），以及
-* 以粗端点为心的 41×91 声学窗（±200 ms、10 ms 帧移）：80 维 log-mel、log-RMS 及其差分、
-  频谱通量、8 维谱距。
-
-405k 参数，跑在 CPU 上（本机 39 词的整句约 20 ms），把 80 ms 的类别栅格变成连续时间。
-`--local-head auto`（默认）在有该目录时启用，`off` 留在栅格上，`on` 没有就报错。加载时会校验
-契约常量、张量形状、91 维归一化器和规范先验，包不匹配就在加载阶段失败，而不是输出看似合理的错值。
-
-```bash
-align --audio speech.wav --text transcript.txt --language English --local-head on
-```
-
-该移植是参考实现（`qwen_fa_ultra`）的逐式转写，并与 `tools/gold/local_head/` 下冻结的中间量对拍：
-特征 `1.5e-5`、head offset 与整段细化区间 `0.0 ms`。471 句 Buckeye 端到端对拍，
-端点差 p50 `0.06 ms` / p90 `0.34 ms`；长尾来自 `docs/perf.md` 已记录的粗对齐 argmax
-并列，与 head 无关。常规差异剩下的是两个塔 f16/bf16 的差——因为 head 直接读隐状态，
-它用的是参考实现的 RMSNorm 形式（不加权方差），而非粗路径里那个把权重折进方差的等价形式。
 
 ### 为什么选择 wgpu？
 
