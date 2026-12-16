@@ -1,9 +1,9 @@
 //! CPU text decoder — the runtime for machines with no usable GPU adapter, and
 //! the host-side oracle the GPU decoder can be diffed against.
 //!
-//! * **Activations are f32, weights are f16.**  Every linear reads its weight
-//!   matrix straight out of the mapped safetensors file and converts per
-//!   element, so a decode step streams half the bytes.  Accumulation is f32.
+//! * **Activations are stored in f16 between ops, with f32 math.** Linear
+//!   weights are converted from their f16-rounded values to f32 once at load.
+//!   Projections that read the same activation share its f32 conversion.
 //! * **Rayon parallelises every op** (rows of a linear, heads of an attention).
 //! * **The f16 rounding points are the contract.**  The GPU stores activations
 //!   as f16 between ops (norm output, every linear output, the KV cache, the
@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use anyhow::{anyhow, Result};
-use half::f16;
+use half::{f16, slice::HalfFloatSliceExt};
 use rayon::prelude::*;
 
 use crate::decoder::{TextConfig, KV_INITIAL_CAP, KV_STEP};
@@ -50,50 +50,48 @@ impl Mat {
         })
     }
 
-    /// Batched over `rows` input vectors: `out[r][o] = Σ_k w[o,k]·x[r,k]`.
-    ///
-    /// Parallelised over **output rows** and accumulated in a transposed scratch
-    /// (`acc[o][r]`), so a weight row is streamed once and reused across the
-    /// whole batch while the activation block — the small tensor — is re-read
-    /// from L2.  The f32 → f16 rounding happens once, as on the GPU.
-    fn batch_dot(&self, x: &[f16], rows: usize, out: &mut [f16]) {
-        debug_assert_eq!(x.len(), rows * self.cols);
-        debug_assert_eq!(out.len(), rows * self.rows);
-        if rows >= 2 {
-            // Prefill: a real GEMM through the `gemm` crate (see
-            // `gemm_row_major`).  Row-major in and out, so no transpose.
-            let xs = widen_batch(x, rows, self.cols);
-            let mut acc = vec![0.0f32; rows * self.rows];
-            gemm_row_major(&mut acc, &xs, &self.data, rows, self.rows, self.cols, 0.0);
-            out.par_iter_mut().enumerate().for_each(|(i, y)| *y = f16::from_f32(acc[i]));
-            return;
-        }
-        let acc = self.dot_transposed(x, rows);
-        let n_out = self.rows;
-        out.par_iter_mut()
-            .enumerate()
-            .for_each(|(i, y)| *y = f16::from_f32(acc[(i % n_out) * rows + i / n_out]));
+    /// Project a previously widened [rows, cols] batch. Q/K/V and gate/up
+    /// share this input, and all projections reuse a single output scratch.
+    fn batch_dot(&self, xs: &[f32], rows: usize, out: &mut [f16], scratch: &mut [f32]) {
+        let acc = &mut scratch[..rows * self.rows];
+        gemm_row_major(acc, xs, &self.data, rows, self.rows, self.cols, 0.0);
+        out.par_chunks_mut(self.rows)
+            .zip(acc.par_chunks(self.rows))
+            .for_each(|(dst, src)| dst.convert_from_f32_slice(src));
     }
 
-    /// `h[r][o] += Σ_k w[o,k]·x[r,k]` — the residual-consumed projections
-    /// (`o_proj`, `down_proj`), matching the GPU's accumulating GEMM.
-    fn batch_dot_acc(&self, x: &[f16], rows: usize, h: &mut [f16]) {
-        debug_assert_eq!(x.len(), rows * self.cols);
-        debug_assert_eq!(h.len(), rows * self.rows);
+    /// Project, then add the old residual in f32 before the same f16 rounding.
+    fn batch_dot_acc(
+        &self,
+        x: &[f16],
+        rows: usize,
+        h: &mut [f16],
+        xs: &mut [f32],
+        scratch: &mut [f32],
+    ) {
         if rows >= 2 {
-            let xs = widen_batch(x, rows, self.cols);
-            let mut acc = vec![0.0f32; rows * self.rows];
-            gemm_row_major(&mut acc, &xs, &self.data, rows, self.rows, self.cols, 0.0);
-            h.par_iter_mut()
-                .enumerate()
-                .for_each(|(i, y)| *y = f16::from_f32(y.to_f32() + acc[i]));
-            return;
+            let xs = widen_batch_into(x, self.cols, xs);
+            let acc = &mut scratch[..rows * self.rows];
+            gemm_row_major(acc, xs, &self.data, rows, self.rows, self.cols, 0.0);
+            h.par_iter_mut().zip(acc.par_iter()).for_each(|(y, &z)| {
+                *y = f16::from_f32(y.to_f32() + z);
+            });
+        } else {
+            let acc = self.dot_transposed(x, rows);
+            h.par_iter_mut().zip(acc.par_iter()).for_each(|(y, &z)| {
+                *y = f16::from_f32(y.to_f32() + z);
+            });
         }
-        let acc = self.dot_transposed(x, rows);
-        let n_out = self.rows;
-        h.par_iter_mut().enumerate().for_each(|(i, y)| {
-            *y = f16::from_f32(y.to_f32() + acc[(i % n_out) * rows + i / n_out]);
-        });
+    }
+
+    /// Keep the existing GEMV path for a one-position call.
+    fn project(&self, x: &[f16], xs: &[f32], rows: usize, out: &mut [f16], acc: &mut [f32]) {
+        if rows >= 2 {
+            self.batch_dot(xs, rows, out, acc);
+        } else {
+            let acc = self.dot_transposed(x, rows);
+            out.convert_from_f32_slice(&acc);
+        }
     }
 
     /// `acc[o][r] = Σ_k w[o,k]·x[r,k]`, parallel over blocks of `o`.
@@ -280,11 +278,6 @@ impl CpuTextDecoder {
         self.cap
     }
 
-    fn rope_at(&self, pos: usize, j: usize) -> (f32, f32) {
-        let hd = self.cfg.head_dim;
-        (self.cos[pos * hd + j], self.sin[pos * hd + j])
-    }
-
     /// rms_norm over one row: f32 reduction, f16 output (the GPU writes f16).
     fn rms_norm_row(&self, x: &[f16], w: &[f32], out: &mut [f16]) {
         let n = x.len();
@@ -296,27 +289,6 @@ impl CpuTextDecoder {
         let inv = 1.0f32 / (sum2 / n as f32 + self.cfg.rms_norm_eps).sqrt();
         for i in 0..n {
             out[i] = f16::from_f32(x[i].to_f32() * inv * w[i]);
-        }
-    }
-
-    /// Norm + rotate-half RoPE for one head row, mirroring `shaders::qkv_extract`
-    /// (`rope_elem`): `inv_rms` comes from the *raw* values without the norm
-    /// weight, the weight is applied per element, then the halves rotate.
-    fn norm_rope_head(&self, raw: &[f16], nw: &[f32], pos: usize, out: &mut [f16]) {
-        let hd = self.cfg.head_dim;
-        let half = hd / 2;
-        let mut sum2 = 0.0f32;
-        for v in raw {
-            let f = v.to_f32();
-            sum2 += f * f;
-        }
-        let inv = 1.0f32 / (sum2 / hd as f32 + self.cfg.rms_norm_eps).sqrt();
-        for j in 0..hd {
-            let xj = raw[j].to_f32() * inv * nw[j];
-            let (pj, sign) = if j < half { (j + half, -1.0f32) } else { (j - half, 1.0f32) };
-            let xp = raw[pj].to_f32() * inv * nw[pj];
-            let (c, s) = self.rope_at(pos, j);
-            out[j] = f16::from_f32(xj * c + sign * xp * s);
         }
     }
 
@@ -358,9 +330,7 @@ impl CpuTextDecoder {
                 let qh = &q[r * row_elems + h * hd..r * row_elems + (h + 1) * hd];
                 // The query head is f16 (it comes out of the rope epilogue), so
                 // it is widened once per (row, head) — not per key.
-                for (d, s) in qrow.iter_mut().zip(qh) {
-                    *d = s.to_f32();
-                }
+                qh.convert_to_f32_slice(qrow);
                 let kh = h / rep;
                 let kh_base = base + kh * kv_stride;
                 let krow_all = &self.k_cache[kh_base..kh_base + valid * hd];
@@ -403,9 +373,7 @@ impl CpuTextDecoder {
                         acc[j] += w * vrow[j];
                     }
                 }
-                for j in 0..hd {
-                    out[j] = f16::from_f32(acc[j]);
-                }
+                out.convert_from_f32_slice(acc);
             }
         })
         .for_each(|_| {});
@@ -429,50 +397,60 @@ impl CpuTextDecoder {
         let mut gate = vec![f16::from_f32(0.0); rows * inter];
         let mut up = vec![f16::from_f32(0.0); rows * inter];
 
+        let mut widened = vec![0.0f32; rows * hs.max(q_dim).max(inter)];
+        let mut projected = vec![0.0f32; rows * hs.max(q_dim).max(kv_dim).max(inter)];
+
         let mut timings = [0.0f64; 5];
         let mut mark = std::time::Instant::now();
         for (li, layer) in self.layers.iter().enumerate() {
             // 1. input norm
-            for r in 0..rows {
-                let (src, dst) = (&x[r * hs..(r + 1) * hs], &mut normed[r * hs..(r + 1) * hs]);
+            x.par_chunks(hs).zip(normed.par_chunks_mut(hs)).for_each(|(src, dst)| {
                 self.rms_norm_row(src, &layer.iln, dst);
-            }
+            });
             timings[0] += mark.elapsed().as_secs_f64() * 1000.0;
             mark = std::time::Instant::now();
             // 2. q / k / v projections
-            layer.q_proj.batch_dot(&normed, rows, &mut q);
-            layer.k_proj.batch_dot(&normed, rows, &mut k);
-            layer.v_proj.batch_dot(&normed, rows, &mut v);
+            let xs = widen_batch_into(&normed, hs, &mut widened);
+            layer.q_proj.project(&normed, xs, rows, &mut q, &mut projected);
+            layer.k_proj.project(&normed, xs, rows, &mut k, &mut projected);
+            layer.v_proj.project(&normed, xs, rows, &mut v, &mut projected);
             timings[1] += mark.elapsed().as_secs_f64() * 1000.0;
             mark = std::time::Instant::now();
 
-            // 3. q/k norm + rope, v straight into the cache
-            let k_layer = li * nkvh * kv_stride;
-            let v_off = li * nkvh * kv_stride;
-            let mut raw = vec![f16::from_f32(0.0); hd];
-            let mut tmp = vec![f16::from_f32(0.0); hd];
-            for r in 0..rows {
-                let pos = q0 + r;
-                for h in 0..nqh {
-                    let off = r * q_dim + h * hd;
-                    raw.copy_from_slice(&q[off..off + hd]);
-                    self.norm_rope_head(&raw, &layer.qn, pos, &mut tmp);
-                    q[off..off + hd].copy_from_slice(&tmp);
-                }
-                for h in 0..nkvh {
-                    let off = r * kv_dim + h * hd;
-                    raw.copy_from_slice(&k[off..off + hd]);
-                    self.norm_rope_head(&raw, &layer.kn, pos, &mut tmp);
-                    let dst = k_layer + h * kv_stride + pos * hd;
-                    for (d, t) in self.k_cache[dst..dst + hd].iter_mut().zip(&tmp) {
-                        *d = t.to_f32(); // `tmp` is already f16-rounded
+            // 3. Keep the reduction order within a head; parallelize only
+            // across independent query rows and disjoint K/V head slabs.
+            let eps = self.cfg.rms_norm_eps;
+            let cos = &self.cos;
+            let sin = &self.sin;
+            q.par_chunks_mut(q_dim).enumerate().for_each_init(
+                || vec![0.0f32; hd],
+                |wide, (r, row)| {
+                    let pos = q0 + r;
+                    let (c, s) = (&cos[pos * hd..][..hd], &sin[pos * hd..][..hd]);
+                    for head in row.chunks_mut(hd) {
+                        head.convert_to_f32_slice(wide);
+                        norm_rope_head(wide, &layer.qn, c, s, eps, head);
                     }
-                    let dv = v_off + h * kv_stride + pos * hd;
-                    for (d, s) in self.v_cache[dv..dv + hd].iter_mut().zip(&v[off..off + hd]) {
-                        *d = s.to_f32();
+                },
+            );
+            let cache_start = li * nkvh * kv_stride;
+            let cache_end = cache_start + nkvh * kv_stride;
+            self.k_cache[cache_start..cache_end].par_chunks_mut(kv_stride)
+                .zip(self.v_cache[cache_start..cache_end].par_chunks_mut(kv_stride))
+                .enumerate()
+                .for_each(|(h, (keys, vals))| {
+                    let mut wide = vec![0.0f32; hd];
+                    let mut tmp = vec![f16::ZERO; hd];
+                    for r in 0..rows {
+                        let pos = q0 + r;
+                        let off = r * kv_dim + h * hd;
+                        let (c, s) = (&cos[pos * hd..][..hd], &sin[pos * hd..][..hd]);
+                        k[off..off + hd].convert_to_f32_slice(&mut wide);
+                        norm_rope_head(&wide, &layer.kn, c, s, eps, &mut tmp);
+                        tmp.convert_to_f32_slice(&mut keys[pos * hd..][..hd]);
+                        v[off..off + hd].convert_to_f32_slice(&mut vals[pos * hd..][..hd]);
                     }
-                }
-            }
+                });
 
             timings[2] += mark.elapsed().as_secs_f64() * 1000.0;
             mark = std::time::Instant::now();
@@ -482,27 +460,27 @@ impl CpuTextDecoder {
             mark = std::time::Instant::now();
 
             // 5. o_proj + residual
-            layer.o_proj.batch_dot_acc(&attn, rows, x);
+            layer.o_proj.batch_dot_acc(&attn, rows, x, &mut widened, &mut projected);
             timings[1] += mark.elapsed().as_secs_f64() * 1000.0;
             mark = std::time::Instant::now();
 
             // 6. post-attention norm
-            for r in 0..rows {
-                let (src, dst) = (&x[r * hs..(r + 1) * hs], &mut norm2[r * hs..(r + 1) * hs]);
+            x.par_chunks(hs).zip(norm2.par_chunks_mut(hs)).for_each(|(src, dst)| {
                 self.rms_norm_row(src, &layer.pln, dst);
-            }
+            });
 
             // 7-9. gate/up, silu, down + residual
-            layer.gate.batch_dot(&norm2, rows, &mut gate);
-            layer.up.batch_dot(&norm2, rows, &mut up);
-            for (gr, ur) in gate.chunks_mut(inter).zip(up.chunks(inter)) {
-                for i in 0..inter {
-                    let g = gr[i].to_f32();
-                    let silu = g / (1.0 + (-g).exp());
-                    gr[i] = f16::from_f32(silu * ur[i].to_f32());
+            let xs = widen_batch_into(&norm2, hs, &mut widened);
+            layer.gate.project(&norm2, xs, rows, &mut gate, &mut projected);
+            layer.up.project(&norm2, xs, rows, &mut up, &mut projected);
+            gate.par_chunks_mut(inter).zip(up.par_chunks(inter)).for_each(|(gr, ur)| {
+                for (g, u) in gr.iter_mut().zip(ur) {
+                    let x = g.to_f32();
+                    let silu = x / (1.0 + (-x).exp());
+                    *g = f16::from_f32(silu * u.to_f32());
                 }
-            }
-            layer.down.batch_dot_acc(&gate, rows, x);
+            });
+            layer.down.batch_dot_acc(&gate, rows, x, &mut widened, &mut projected);
             timings[4] += mark.elapsed().as_secs_f64() * 1000.0;
             mark = std::time::Instant::now();
         }
@@ -559,18 +537,32 @@ impl CpuTextDecoder {
     }
 }
 
-/// f16 activations → f32, once per op (see [`Mat::dot_transposed`] for why the
-/// conversion must not sit in an inner loop).
-fn widen_batch(x: &[f16], rows: usize, cols: usize) -> Vec<f32> {
-    let mut xs = vec![0.0f32; rows * cols];
-    xs.par_chunks_mut(cols)
-        .zip(x.par_chunks(cols))
-        .for_each(|(dst, src)| {
-            for (d, s) in dst.iter_mut().zip(src) {
-                *d = s.to_f32();
-            }
-        });
+/// Widen one rounded activation batch, using the half crate's slice conversion
+/// on targets with native support. Use only the live span of the reusable buffer.
+fn widen_batch_into<'a>(x: &[f16], cols: usize, buffer: &'a mut [f32]) -> &'a [f32] {
+    let xs = &mut buffer[..x.len()];
+    xs.par_chunks_mut(cols).zip(x.par_chunks(cols)).for_each(|(dst, src)| {
+        src.convert_to_f32_slice(dst);
+    });
     xs
+}
+
+/// Normalize and rotate one head. The f32 sum and per-element association are
+/// unchanged; only the f16-to-f32 conversion moves out of the inner loop.
+fn norm_rope_head(raw: &[f32], nw: &[f32], cos: &[f32], sin: &[f32], eps: f32, out: &mut [f16]) {
+    let hd = raw.len();
+    let half = hd / 2;
+    let mut sum2 = 0.0f32;
+    for &v in raw {
+        sum2 += v * v;
+    }
+    let inv = 1.0f32 / (sum2 / hd as f32 + eps).sqrt();
+    for j in 0..hd {
+        let xj = raw[j] * inv * nw[j];
+        let (pj, sign) = if j < half { (j + half, -1.0f32) } else { (j - half, 1.0f32) };
+        let xp = raw[pj] * inv * nw[pj];
+        out[j] = f16::from_f32(xj * cos[j] + sign * xp * sin[j]);
+    }
 }
 
 /// `out[r][o] = Σ_k x[r][k]·w[o][k]` (row-major throughout, `w` = `[n, k]`), via
@@ -637,6 +629,43 @@ fn gemm_row_major(out: &mut [f32], x: &[f32], w: &[f32], m: usize, n: usize, k: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Reuse one scratch over different projection widths without changing f16 bits.
+    #[test]
+    fn shared_widened_batch_preserves_projection_and_residual_bits() {
+        let (m, k) = (17, 128);
+        let x: Vec<f16> = (0..m * k)
+            .map(|i| f16::from_f32((i as i32 % 127 - 63) as f32 / 64.0))
+            .collect();
+        let mut wide = vec![f32::NAN; (m + 1) * k];
+        let mut scratch = vec![f32::NAN; m * 96];
+        let mut oracle = vec![0.0f32; m * 96];
+        let expected_x: Vec<f32> = x.iter().map(|v| v.to_f32()).collect();
+        let input = widen_batch_into(&x, k, &mut wide);
+        assert_eq!(input, expected_x);
+        for n in [96, 32, 64] {
+            let mat = Mat {
+                data: (0..n * k).map(|i| (i as i32 % 47 - 23) as f32 / 32.0).collect(),
+                rows: n,
+                cols: k,
+            };
+            let mut out = vec![f16::ZERO; m * n];
+            mat.project(&x, input, m, &mut out, &mut scratch);
+            gemm_row_major(&mut oracle[..m * n], &expected_x, &mat.data, m, n, k, 0.0);
+            let expect = oracle[..m * n].iter().map(|&v| f16::from_f32(v));
+            assert!(out.iter().copied().zip(expect).all(|(a, b)| a.to_bits() == b.to_bits()));
+        }
+        let mat = Mat {
+            data: (0..32 * k).map(|i| (i as i32 % 29 - 14) as f32 / 16.0).collect(),
+            rows: 32,
+            cols: k,
+        };
+        let mut h = vec![f16::from_f32(0.125); m * mat.rows];
+        gemm_row_major(&mut oracle[..h.len()], &expected_x, &mat.data, m, mat.rows, k, 0.0);
+        mat.batch_dot_acc(&x, m, &mut h, &mut wide, &mut scratch);
+        let expect = oracle[..h.len()].iter().map(|&v| f16::from_f32(0.125 + v));
+        assert!(h.iter().copied().zip(expect).all(|(a, b)| a.to_bits() == b.to_bits()));
+    }
 
     /// Pin the `gemm` wrapper against a hand-written triple loop — at a toy shape
     /// *and* the production ones, because the crate branches (packing, threading
